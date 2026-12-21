@@ -82,6 +82,11 @@ enum Cmd {
     },
     /// Copy each shot's picked take to DIR/<shot>.<ext>
     Export { dir: PathBuf },
+    /// Write .takes/sheet.html: every take side by side, grouped by shot, to compare in a browser
+    Sheet {
+        #[arg(long)]
+        shot: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -247,6 +252,15 @@ fn main() -> Result<()> {
                 save(&root, &t)?;
             }
             println!("rejected {} ({})", t.id, t.shot);
+        }
+        Cmd::Sheet { shot } => {
+            let takes: Vec<Take> = load(&root)?
+                .into_iter()
+                .filter(|t| shot.as_ref().is_none_or(|s| &t.shot == s))
+                .collect();
+            let path = root.join("sheet.html");
+            fs::write(&path, sheet(&takes, now_ms()))?;
+            println!("wrote {} ({} takes)", path.display(), takes.len());
         }
         Cmd::Export { dir } => {
             let (done, missing) = export(&root, &dir)?;
@@ -486,6 +500,160 @@ fn export(root: &Path, dir: &Path) -> Result<(usize, Vec<String>)> {
     Ok((done, missing))
 }
 
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// How the sheet shows a take, by its file's extension.
+fn media(blob: &str) -> String {
+    let src = format!("blobs/{}", esc(blob));
+    let ext = Path::new(blob)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" => {
+            format!(r#"<a href="{src}"><img src="{src}" loading="lazy" alt=""></a>"#)
+        }
+        "mp4" | "mov" | "webm" | "m4v" => format!(
+            r#"<video src="{src}#t=0.5" controls loop muted playsinline preload="metadata"></video>"#
+        ),
+        "wav" | "mp3" | "m4a" | "flac" | "ogg" | "aif" | "aiff" => {
+            format!(r#"<audio src="{src}" controls preload="metadata"></audio>"#)
+        }
+        _ => format!(r#"<a class="file" href="{src}">{}</a>"#, esc(blob)),
+    }
+}
+
+/// A self-contained page: every take, grouped by shot (the pick first, then by score, then newest).
+fn sheet(takes: &[Take], now: u64) -> String {
+    let mut shots: Vec<&str> = takes.iter().map(|t| t.shot.as_str()).collect();
+    shots.sort();
+    shots.dedup();
+    let mut body = String::new();
+    for s in &shots {
+        let mut ts: Vec<&Take> = takes.iter().filter(|t| t.shot == *s).collect();
+        let rank = |t: &Take| match t.status {
+            Status::Picked => 0,
+            Status::Candidate => 1,
+            Status::Rejected => 2,
+        };
+        ts.sort_by(|a, b| {
+            rank(a)
+                .cmp(&rank(b))
+                .then(
+                    b.score
+                        .unwrap_or(f64::MIN)
+                        .total_cmp(&a.score.unwrap_or(f64::MIN)),
+                )
+                .then(b.created_ms.cmp(&a.created_ms))
+        });
+        let picked = ts.iter().any(|t| t.status == Status::Picked);
+        body += &format!(
+            r#"<section><h2>{}<span>{} take{}{}</span></h2><div class="grid">"#,
+            esc(s),
+            ts.len(),
+            if ts.len() == 1 { "" } else { "s" },
+            if picked { "" } else { " · no pick yet" }
+        );
+        for t in ts {
+            let (class, badge) = match t.status {
+                Status::Picked => ("picked", r#"<b class="badge">picked</b>"#),
+                Status::Rejected => ("rejected", r#"<b class="badge">rejected</b>"#),
+                Status::Candidate => ("", ""),
+            };
+            let mut facts = Vec::new();
+            if let Some(sc) = t.score {
+                facts.push(format!("score <b>{sc:.2}</b>"));
+            }
+            if let Some(seed) = t.gen.get("seed") {
+                facts.push(format!("seed {}", esc(seed.to_string().trim_matches('"'))));
+            }
+            if let Some(m) = t.gen.get("model").and_then(Value::as_str) {
+                facts.push(esc(m));
+            }
+            facts.push(ago(now.saturating_sub(t.created_ms)));
+            let text = ["prompt", "text"]
+                .iter()
+                .find_map(|k| t.gen.get(*k).and_then(Value::as_str))
+                .map(|p| format!(r#"<p class="prompt" title="{0}">{0}</p>"#, esc(p)))
+                .unwrap_or_default();
+            let note = t
+                .note
+                .as_deref()
+                .map(|n| format!(r#"<p class="note">{}</p>"#, esc(n)))
+                .unwrap_or_default();
+            let id = esc(&t.id);
+            let cmds = match t.status {
+                Status::Picked => {
+                    format!(r#"<button data-cmd="take reject {id}">copy reject</button>"#)
+                }
+                Status::Rejected => {
+                    format!(r#"<button data-cmd="take pick {id}">copy pick</button>"#)
+                }
+                Status::Candidate => format!(
+                    r#"<button data-cmd="take pick {id}">copy pick</button><button data-cmd="take reject {id}">copy reject</button>"#
+                ),
+            };
+            body += &format!(
+                r#"<article class="{class}"><div class="media">{}</div><div class="meta"><div class="top"><code>{}</code>{badge}</div><p class="facts">{}</p>{text}{note}<div class="cmds">{cmds}</div></div></article>"#,
+                media(&t.blob),
+                esc(&t.id),
+                facts.join(" · ")
+            );
+        }
+        body += "</div></section>";
+    }
+    format!(
+        r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>takes</title><style>{SHEET_CSS}</style><header><h1>takes</h1><span>{} takes · {} shots</span><label><input type="checkbox" id="hide"> hide rejected</label></header><main>{body}</main><script>{SHEET_JS}</script></html>"#,
+        takes.len(),
+        shots.len()
+    )
+}
+
+const SHEET_CSS: &str = r#"
+:root{color-scheme:dark;--bg:#111214;--card:#1b1c1f;--line:#2b2d31;--text:#e7e7e9;--dim:#9a9ca3;--pick:#3ecf8e;--rej:#e5484d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{position:sticky;top:0;z-index:1;display:flex;gap:16px;align-items:baseline;padding:14px 24px;background:rgba(17,18,20,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+header h1{margin:0;font-size:16px}header span{color:var(--dim)}header label{margin-left:auto;color:var(--dim);cursor:pointer;user-select:none}
+main{padding:8px 24px 48px}section{margin-top:24px}
+h2{display:flex;gap:12px;align-items:baseline;margin:0 0 12px;font-size:15px;font-weight:600}h2 span{color:var(--dim);font-weight:400;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px}
+article{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+article.picked{border-color:var(--pick);box-shadow:0 0 0 1px var(--pick)}article.rejected{opacity:.45}article.rejected:hover{opacity:1}
+.media{display:flex;align-items:center;justify-content:center;background:#000;min-height:64px}
+.media img,.media video{display:block;width:100%;max-height:420px;object-fit:contain}.media audio{width:100%;margin:18px 12px}
+.media .file{padding:24px;color:var(--dim);word-break:break-all}
+.meta{display:flex;flex-direction:column;gap:6px;padding:10px 12px 12px;flex:1}
+.top{display:flex;align-items:center;gap:8px}code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dim)}
+.badge{margin-left:auto;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.picked .badge{background:var(--pick);color:#08150f}.rejected .badge{background:var(--rej);color:#fff}
+p{margin:0}.facts{color:var(--dim);font-size:12px}.facts b{color:var(--text)}
+.prompt{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;font-size:12.5px}
+.note{font-size:12.5px;color:#f0b37e}.note::before{content:"note: ";color:var(--dim)}
+.cmds{display:flex;gap:8px;margin-top:auto;padding-top:6px}
+button{flex:1;padding:5px 0;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--text);font:inherit;font-size:12px;cursor:pointer}
+button:hover{border-color:var(--dim)}button.done{border-color:var(--pick);color:var(--pick)}
+body.hide article.rejected{display:none}
+"#;
+
+const SHEET_JS: &str = r#"
+document.querySelectorAll('video').forEach(v => {
+  v.onmouseenter = () => v.play().catch(() => {});
+  v.onmouseleave = () => v.pause();
+});
+document.getElementById('hide').onchange = e => document.body.classList.toggle('hide', e.target.checked);
+document.querySelectorAll('button[data-cmd]').forEach(b => b.onclick = async () => {
+  await navigator.clipboard.writeText(b.dataset.cmd);
+  const t = b.textContent; b.textContent = 'copied'; b.classList.add('done');
+  setTimeout(() => { b.textContent = t; b.classList.remove('done'); }, 1200);
+});
+"#;
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -586,6 +754,50 @@ mod tests {
         );
         fs::remove_dir_all(&base)?;
         Ok(())
+    }
+
+    #[test]
+    fn sheet_page() {
+        let t = |id: &str, shot: &str, blob: &str, status, score| Take {
+            id: id.into(),
+            shot: shot.into(),
+            file: blob.into(),
+            blob: blob.into(),
+            created_ms: 0,
+            status,
+            gen: json!({"prompt": "a <b> & \"c\"", "seed": 7}),
+            parent: None,
+            note: Some("too dark".into()),
+            score,
+        };
+        let html = sheet(
+            &[
+                t("aaaa1111", "s01", "x.mp4", Status::Rejected, None),
+                t("bbbb2222", "s01", "y.png", Status::Picked, Some(0.5)),
+                t("cccc3333", "d13", "z.wav", Status::Candidate, Some(1.0)),
+            ],
+            60_000,
+        );
+        assert!(
+            html.contains("a &lt;b&gt; &amp; &quot;c&quot;"),
+            "prompts are escaped"
+        );
+        assert!(!html.contains("<b> &"));
+        assert!(html.contains(r#"<video src="blobs/x.mp4#t=0.5""#));
+        assert!(html.contains(r#"<audio src="blobs/z.wav""#));
+        assert!(html.contains(r#"data-cmd="take reject bbbb2222""#));
+        assert!(
+            !html.contains(r#"data-cmd="take pick bbbb2222""#),
+            "no pick button on the pick"
+        );
+        assert!(
+            html.find("d13").unwrap() < html.find("s01").unwrap(),
+            "shots sorted"
+        );
+        assert!(
+            html.find("bbbb2222").unwrap() < html.find("aaaa1111").unwrap(),
+            "the pick before a rejected take"
+        );
     }
 
     #[test]

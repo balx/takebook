@@ -34,6 +34,8 @@ From Python:
 subprocess.run(["take", "add", "--shot", name, out, "--gen", json.dumps({"prompt": prompt, "seed": seed})], check=True)
 ```
 
+More in [examples/](examples/): the whole loop with ffmpeg, seeds of a still, voice takes scored by speech recognition.
+
 ## Store
 
 - `.takes/blobs/<blake3>.<ext>`: a copy of every take, named by its content. Never overwritten or deleted.

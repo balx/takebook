@@ -44,8 +44,19 @@ More in [examples/](examples/): the whole loop with ffmpeg, seeds of a still, vo
 
 ## Install
 
+A binary for macOS (Apple Silicon) or Linux (x86_64, arm64), from [releases](https://github.com/balx/takebook/releases):
+
 ```sh
-nix profile install github:balx/takebook    # or: cargo install --path .
+curl -L https://github.com/balx/takebook/releases/latest/download/take-aarch64-apple-darwin.tar.gz | tar xz   # puts ./take here
+```
+
+Linux: `take-x86_64-unknown-linux-musl.tar.gz` or `take-aarch64-unknown-linux-musl.tar.gz`, static.
+
+Or with Nix or Cargo:
+
+```sh
+nix profile install github:balx/takebook
+cargo install --git https://github.com/balx/takebook
 ```
 
 As a flake input: `inputs.takebook.url = "github:balx/takebook";`, then `takebook.packages.${system}.default`.

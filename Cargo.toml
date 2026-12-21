@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Local-first take tracker for AI films: record every generation, pick the best, export selects"
 license = "MIT"
+repository = "https://github.com/balx/takebook"
+keywords = ["ai", "film", "generative", "takes", "cli"]
+categories = ["command-line-utilities", "multimedia"]
 
 [[bin]]
 name = "take"

@@ -158,10 +158,13 @@ fn main() -> Result<()> {
         }
         Cmd::Ls { shot } => {
             let now = now_ms();
-            for t in load(&root)?
-                .iter()
+            let takes: Vec<Take> = load(&root)?
+                .into_iter()
                 .filter(|t| shot.as_ref().is_none_or(|s| &t.shot == s))
-            {
+                .collect();
+            let w = |f: fn(&Take) -> usize| takes.iter().map(f).max().unwrap_or(0);
+            let (ws, wf) = (w(|t| t.shot.chars().count()), w(|t| t.file.chars().count()));
+            for t in &takes {
                 let mark = match t.status {
                     Status::Picked => '*',
                     Status::Rejected => 'x',
@@ -177,7 +180,7 @@ fn main() -> Result<()> {
                     .take(50)
                     .collect();
                 println!(
-                    "{mark} {}  {:<10} {:>8}  {:<10} {}  {}",
+                    "{mark} {}  {:<ws$}  {:>7}  {:>6}  {:<wf$}  {}",
                     t.id,
                     t.shot,
                     ago(now - t.created_ms),

@@ -54,7 +54,12 @@ enum Cmd {
         parent: Option<String>,
         #[arg(long)]
         note: Option<String>,
+        /// How good it is, higher is better (e.g. how well speech recognition heard the line)
+        #[arg(long)]
+        score: Option<f64>,
     },
+    /// Set a take's score, higher is better: take score 3fa9 0.96
+    Score { id: String, value: f64 },
     /// List takes, oldest first (* = picked, x = rejected)
     Ls {
         #[arg(long)]
@@ -62,10 +67,19 @@ enum Cmd {
     },
     /// Print one take as JSON
     Show { id: String },
-    /// Make this take the one used for its shot
-    Pick { id: String },
-    /// Mark a take as rejected (the file is kept)
-    Reject { id: String },
+    /// Make this take the one used for its shot; --best SHOT picks its highest-scored take that is not rejected
+    Pick {
+        #[arg(required_unless_present = "best")]
+        id: Option<String>,
+        #[arg(long, conflicts_with = "id")]
+        best: Option<String>,
+    },
+    /// Mark a take as rejected (the file is kept): take reject 3fa9 --note "garbled the second word"
+    Reject {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// Copy each shot's picked take to DIR/<shot>.<ext>
     Export { dir: PathBuf },
 }
@@ -93,6 +107,8 @@ struct Take {
     parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    score: Option<f64>,
 }
 
 fn main() -> Result<()> {
@@ -140,6 +156,7 @@ fn main() -> Result<()> {
                     Value::Object(gen.clone()),
                     parent.clone(),
                     note.clone(),
+                    None,
                 )?);
             }
         }
@@ -149,12 +166,27 @@ fn main() -> Result<()> {
             gen,
             parent,
             note,
+            score,
         } => {
             let gen: Value = match gen {
                 Some(s) => serde_json::from_str(&s).context("--gen must be a JSON object")?,
                 None => json!({}),
             };
-            report(record(&root, &shot, &file, gen, parent, note)?);
+            report(record(
+                &root,
+                &shot,
+                &file,
+                gen,
+                parent,
+                note,
+                check_score(score)?,
+            )?);
+        }
+        Cmd::Score { id, value } => {
+            let mut t = find(&root, &id)?;
+            t.score = check_score(Some(value))?;
+            save(&root, &t)?;
+            println!("scored {} ({}) {value}", t.id, t.shot);
         }
         Cmd::Ls { shot } => {
             let now = now_ms();
@@ -171,6 +203,7 @@ fn main() -> Result<()> {
                     Status::Candidate => ' ',
                 };
                 let seed = t.gen.get("seed").map(|v| v.to_string()).unwrap_or_default();
+                let score = t.score.map(|s| format!("{s:.2}")).unwrap_or_default();
                 let prompt: String = t
                     .gen
                     .get("prompt")
@@ -179,24 +212,40 @@ fn main() -> Result<()> {
                     .chars()
                     .take(50)
                     .collect();
+                let note = t
+                    .note
+                    .as_deref()
+                    .map(|n| format!("  ({n})"))
+                    .unwrap_or_default();
                 println!(
-                    "{mark} {}  {:<ws$}  {:>7}  {:>6}  {:<wf$}  {}",
+                    "{mark} {}  {:<ws$}  {:>7}  {:>6}  {:>5}  {:<wf$}  {}{}",
                     t.id,
                     t.shot,
                     ago(now - t.created_ms),
                     seed.trim_matches('"'),
+                    score,
                     t.file,
-                    prompt
+                    prompt,
+                    note
                 );
             }
         }
         Cmd::Show { id } => println!("{}", serde_json::to_string_pretty(&find(&root, &id)?)?),
-        Cmd::Pick { id } => {
+        Cmd::Pick { id, best: shot } => {
+            let id = match shot {
+                Some(s) => best(&root, &s)?.id,
+                None => id.expect("clap requires an id without --best"),
+            };
             let t = set_status(&root, &id, Status::Picked)?;
-            println!("picked {} for {}", t.id, t.shot);
+            let score = t.score.map(|s| format!(", score {s}")).unwrap_or_default();
+            println!("picked {} for {}{score}", t.id, t.shot);
         }
-        Cmd::Reject { id } => {
-            let t = set_status(&root, &id, Status::Rejected)?;
+        Cmd::Reject { id, note } => {
+            let mut t = set_status(&root, &id, Status::Rejected)?;
+            if note.is_some() {
+                t.note = note;
+                save(&root, &t)?;
+            }
             println!("rejected {} ({})", t.id, t.shot);
         }
         Cmd::Export { dir } => {
@@ -284,6 +333,7 @@ fn record(
     gen: Value,
     parent: Option<String>,
     note: Option<String>,
+    score: Option<f64>,
 ) -> Result<(Take, bool)> {
     if !gen.is_object() {
         bail!("generation info must be a JSON object");
@@ -322,6 +372,7 @@ fn record(
         gen,
         parent,
         note,
+        score,
     };
     // create_new: a short-id collision must fail loudly, never replace another take
     let mut f = fs::OpenOptions::new()
@@ -369,6 +420,24 @@ fn find(root: &Path, id: &str) -> Result<Take> {
         0 => bail!("no take {id}"),
         n => bail!("{n} takes start with {id}; type more of the id"),
     }
+}
+
+fn check_score(s: Option<f64>) -> Result<Option<f64>> {
+    match s {
+        Some(v) if !v.is_finite() => bail!("a score must be a number, not {v}"),
+        _ => Ok(s),
+    }
+}
+
+/// The shot's highest-scored take that is not rejected; the newest wins a tie.
+fn best(root: &Path, shot: &str) -> Result<Take> {
+    load(root)?
+        .into_iter()
+        .filter(|t| t.shot == shot && t.status != Status::Rejected)
+        .filter_map(|t| t.score.map(|s| (s, t)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, t)| t)
+        .with_context(|| format!("no scored take of {shot} that is not rejected"))
 }
 
 fn set_status(root: &Path, id: &str, s: Status) -> Result<Take> {
@@ -470,7 +539,7 @@ mod tests {
         let f = base.join("s05.png");
 
         fs::write(&f, "take one")?;
-        let (a, new) = record(&root, "s05", &f, json!({"seed": 1}), None, None)?;
+        let (a, new) = record(&root, "s05", &f, json!({"seed": 1}), None, None, None)?;
         assert!(new);
         fs::write(&f, "take two")?; // the generator overwrites its output
         let (b, _) = record(
@@ -480,13 +549,22 @@ mod tests {
             json!({"seed": 2}),
             Some(a.id.clone()),
             None,
+            None,
         )?;
-        let (same, new) = record(&root, "s05", &f, json!({}), None, None)?;
+        let (same, new) = record(&root, "s05", &f, json!({}), None, None, None)?;
         assert!(!new && same.id == b.id, "identical file is not a new take");
-        let (_, new) = record(&root, "s07", &f, json!({}), None, None)?;
+        let (_, new) = record(&root, "s07", &f, json!({}), None, None, None)?;
         assert!(new, "the same file may be a take of another shot");
         fs::write(base.join("s06.png"), "other shot")?;
-        record(&root, "s06", &base.join("s06.png"), json!({}), None, None)?;
+        record(
+            &root,
+            "s06",
+            &base.join("s06.png"),
+            json!({}),
+            None,
+            None,
+            None,
+        )?;
 
         set_status(&root, &b.id, Status::Picked)?;
         set_status(&root, &a.id, Status::Picked)?;
@@ -506,6 +584,36 @@ mod tests {
             "take one",
             "first take survived the overwrite"
         );
+        fs::remove_dir_all(&base)?;
+        Ok(())
+    }
+
+    #[test]
+    fn best_by_score() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("takebook-best-{}", now_ms()));
+        let root = base.join(DIR);
+        fs::create_dir_all(root.join("blobs"))?;
+        fs::create_dir_all(root.join("takes"))?;
+        let f = base.join("d13.wav");
+        let mut ids = Vec::new();
+        for (body, score) in [
+            ("a", Some(0.71)),
+            ("b", Some(1.0)),
+            ("c", None),
+            ("d", Some(0.96)),
+        ] {
+            fs::write(&f, body)?;
+            ids.push(record(&root, "d13", &f, json!({}), None, None, score)?.0.id);
+        }
+        assert!(best(&root, "d07").is_err(), "no takes, no best");
+        assert_eq!(best(&root, "d13")?.id, ids[1]);
+        set_status(&root, &ids[1], Status::Rejected)?;
+        assert_eq!(
+            best(&root, "d13")?.id,
+            ids[3],
+            "a rejected take is never best"
+        );
+        assert!(check_score(Some(f64::NAN)).is_err());
         fs::remove_dir_all(&base)?;
         Ok(())
     }

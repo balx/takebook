@@ -13,7 +13,16 @@ take run --shot s05 -- mflux-generate-z-image-turbo --seed 505 --prompt "..." --
 take add --shot s05 clips/s05.mp4 --gen '{"model":"ltx-2","seed":505}'   # a file made some other way
 take ls --shot s05                          # every take of s05; * = picked, x = rejected
 take pick 3fa9                              # id or unique prefix
+take reject 77c1 --note "extra hand"        # rejected takes keep their file and say why
 take export clips/                          # each shot's pick -> clips/<shot>.<ext>
+```
+
+Scores, for takes a script can judge (a speech-recognition match for a voice line, an aesthetic score for a still):
+
+```sh
+take add --shot voice/vi/d13 voice/vi/d13.wav --score 0.71 --gen '{"text":"..."}'
+take score 9b2e 1.0                         # or set it later
+take pick --best voice/vi/d13               # highest score that is not rejected; the newest wins a tie
 ```
 
 `take run` runs the command, then stores what it wrote: the value of its `--output`, `--out` or `-o`, or the files given with `take run --out <file>`.
@@ -29,6 +38,14 @@ subprocess.run(["take", "add", "--shot", name, out, "--gen", json.dumps({"prompt
 
 - `.takes/blobs/<blake3>.<ext>`: a copy of every take, named by its content. Never overwritten or deleted.
 - `.takes/takes/<id>.json`: one file per take (shot, source file, status, generation settings, parent take).
+
+## Install
+
+```sh
+nix profile install github:balx/takebook    # or: cargo install --path .
+```
+
+As a flake input: `inputs.takebook.url = "github:balx/takebook";`, then `takebook.packages.${system}.default`.
 
 ## Develop
 

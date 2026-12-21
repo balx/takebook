@@ -18,6 +18,7 @@ take reject "$first" --note "flicker in the last frames"
 take pick "$second"
 take ls
 
+take sheet                 # .takes/sheet.html: the three takes side by side
 take export selects        # selects/s01.mp4 is the second take, though s01.mp4 now holds the third
 cmp -s selects/s01.mp4 "$(take show "$second" | sed -n 's/.*"blob": "\(.*\)".*/.takes\/blobs\/\1/p')"
 echo "ok: selects/s01.mp4 is take $second ($(pwd))"

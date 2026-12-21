@@ -15,6 +15,7 @@ take ls --shot s05                          # every take of s05; * = picked, x =
 take pick 3fa9                              # id or unique prefix
 take reject 77c1 --note "extra hand"        # rejected takes keep their file and say why
 take export clips/                          # each shot's pick -> clips/<shot>.<ext>
+take sheet                                  # .takes/sheet.html: every take side by side, to compare in a browser
 ```
 
 Scores, for takes a script can judge (a speech-recognition match for a voice line, an aesthetic score for a still):
